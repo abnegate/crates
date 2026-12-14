@@ -27,7 +27,10 @@ default = []
 anthropic = ["tokio/io-util", "tokio/macros", "tokio/process"]
 catalog = ["dep:regex", "dep:scraper"]
 download = ["tokio/fs", "tokio/sync"]
-fastembed = ["dep:fastembed"]
+# tokenizers comes in under fastembed, which no longer enables a regex backend
+# for it once its default features are off, and tokenizers will not compile
+# without one. Enabling it here holds for every fastembed a resolver picks.
+fastembed = ["dep:fastembed", "dep:tokenizers"]
 google = []
 ollama = []
 openai = ["dep:base64", "reqwest/multipart", "tokio/fs"]
@@ -52,6 +55,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokenizers = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 
