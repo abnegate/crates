@@ -37,7 +37,9 @@ use crate::git::group::Group;
 use crate::git::hardened;
 use crate::git::refused;
 pub use crate::worktree::unfinished::Unfinished;
+use std::collections::BTreeSet;
 use std::io::Read;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -61,6 +63,20 @@ const SEGMENT_SEPARATOR: &str = "+";
 
 /// The file a repository's own ignore rules live in.
 const IGNORE_FILE: &str = ".gitignore";
+
+/// What `git check-ignore` exits with when it ignores none of the paths it was
+/// given, which is an answer and not a failure.
+const NOTHING_IGNORED: i32 = 1;
+
+/// How many fields `check-ignore --verbose -z` writes for each path it
+/// ignores: the file the rule came from, the line it stands on, the rule
+/// itself, and the path it covers.
+const IGNORE_MATCH_FIELDS: usize = 4;
+
+/// What a path a pattern could read differently from its own name holds:
+/// `check-ignore` is the one command here that refuses literal pathspecs, so
+/// a path carrying any of these is never asked about and never disowned.
+const PATTERN_CHARACTERS: &[u8] = b"*?[]\\:";
 
 /// Most standard output a local git command may produce before it is torn
 /// down: a run can fill a worktree with untracked files whose names alone run
@@ -137,7 +153,25 @@ fn verify(checkout: &Checkout) -> std::io::Result<()> {
 /// reported as a failure, so no run can make the host hold an unbounded
 /// listing or wait on a wedged command.
 fn run(command: &mut Command, what: &str) -> std::io::Result<Vec<u8>> {
+    read(command, what, None, &[])
+}
+
+/// [`run`], with what to write to the command's standard input and the exit
+/// codes that are answers rather than failures: `git check-ignore` reports
+/// that it ignored none of its paths by exiting, and is given its paths on
+/// standard input so a worktree holding thousands of them cannot overrun an
+/// argument list. Input is written only after the reader thread is running,
+/// so neither side can wedge waiting on the other's pipe.
+fn read(
+    command: &mut Command,
+    what: &str,
+    input: Option<&[u8]>,
+    answers: &[i32],
+) -> std::io::Result<Vec<u8>> {
     command.stdout(Stdio::piped()).stderr(Stdio::null());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn()?;
@@ -164,6 +198,18 @@ fn run(command: &mut Command, what: &str) -> std::io::Result<Vec<u8>> {
         }
         let _ = sender.send(collected);
     });
+    if let Some(input) = input {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("git command has no standard input"))?;
+        let written = stdin.write_all(input);
+        drop(stdin);
+        if let Err(error) = written {
+            terminate(child);
+            return Err(error);
+        }
+    }
     match receiver.recv_timeout(OUTPUT_TIMEOUT) {
         Ok(collected) if collected.len() > MAXIMUM_OUTPUT_BYTES => {
             terminate(child);
@@ -173,7 +219,7 @@ fn run(command: &mut Command, what: &str) -> std::io::Result<Vec<u8>> {
         }
         Ok(collected) => {
             let status = child.wait()?;
-            match status.success() {
+            match status.success() || status.code().is_some_and(|code| answers.contains(&code)) {
                 true => Ok(collected),
                 false => Err(std::io::Error::other(format!("git could not {what}"))),
             }
@@ -278,7 +324,10 @@ pub fn is_worktree(path: &Path) -> bool {
 /// itself, excluding only what the repository's own `.gitignore` files cover
 /// -- those rules are what the repository declares disposable, and a rule a
 /// run adds is itself a change the check sees, a new `.gitignore` included
-/// even when it ignores itself -- and not what an excludes file or
+/// even when it ignores itself, while one standing inside a directory those
+/// rules already disown is as disposable as the directory holding it, a
+/// package directory a run installed into bringing its packages' own
+/// `.gitignore` files with it -- and not what an excludes file or
 /// `info/exclude` does; and every entry marked assume-unchanged or
 /// skip-worktree, whose changes a status never reports; and any gitlink the
 /// index records, which the status is told not to descend into -- descending
@@ -324,7 +373,7 @@ pub fn unfinished(checkout: &Checkout, known: &[&str]) -> std::io::Result<Unfini
     Ok(Unfinished {
         uncommitted: !tracked.is_empty()
             || !untracked.is_empty()
-            || adds_ignore_rules(&everything)
+            || adds_ignore_rules(path, &everything)?
             || hides_changes(&marked)
             || holds_gitlink(&staged),
         unpublished: !known.iter().any(|commit| *commit == head),
@@ -340,13 +389,108 @@ fn holds_gitlink(listing: &[u8]) -> bool {
         .any(|entry| entry.starts_with(GITLINK_MODE.as_bytes()))
 }
 
-/// Whether a listing of untracked files holds a `.gitignore`, anywhere: a new
-/// one is itself a change, and one that ignores itself hides every other file
-/// beneath it from the listing that honours it.
-fn adds_ignore_rules(listing: &[u8]) -> bool {
-    listing
-        .split(|byte| *byte == 0)
-        .any(|entry| entry.rsplit(|byte| *byte == b'/').next() == Some(IGNORE_FILE.as_bytes()))
+/// Whether a listing of untracked files holds a `.gitignore` the repository
+/// has not already disowned: a new one is itself a change, and one that
+/// ignores itself hides every other file beneath it from the listing that
+/// honours it, so it cannot be read from that listing at all.
+///
+/// One inside a directory the repository's own tracked rules ignore is not a
+/// change: a dependency directory a run installed into brings its packages'
+/// own `.gitignore` files with it, and the repository called that whole
+/// directory disposable. The question is asked of the directory holding the
+/// file and never of the file itself, because a rule in a `.gitignore` covers
+/// what stands beside and beneath it and never the directory it sits in, so a
+/// file that ignores itself cannot answer for its own directory.
+fn adds_ignore_rules(path: &Path, listing: &[u8]) -> std::io::Result<bool> {
+    let mut directories = BTreeSet::new();
+    for entry in listing.split(|byte| *byte == 0) {
+        if entry.rsplit(|byte| *byte == b'/').next() != Some(IGNORE_FILE.as_bytes()) {
+            continue;
+        }
+        match entry.len().checked_sub(IGNORE_FILE.len() + 1) {
+            // One at the top of the worktree stands in no directory that
+            // could disown it.
+            None => return Ok(true),
+            Some(end) => {
+                directories.insert(&entry[..end]);
+            }
+        }
+    }
+    if directories.is_empty() {
+        return Ok(false);
+    }
+    let untracked: BTreeSet<&[u8]> = listing.split(|byte| *byte == 0).collect();
+    let disowned = disowned(path, &directories, &untracked)?;
+    Ok(directories
+        .iter()
+        .any(|directory| !disowned.contains(*directory)))
+}
+
+/// Which of `directories` the repository's own tracked `.gitignore` files
+/// ignore, asked of git in one call and answered only where the rule git
+/// matched came from such a file.
+///
+/// A rule from anywhere else declares nothing: `info/exclude` and an excludes
+/// file are a clone's, not the repository's, and a run can write both -- a
+/// global one cannot reach a hardened command, and a repository that
+/// configures one is refused outright, but a clone's own `info/exclude`
+/// reaches this one. Nor does a `.gitignore` the run itself left behind, which
+/// is why `untracked`, every file the worktree does not track, is consulted
+/// before a rule's source is believed.
+fn disowned<'a>(
+    path: &Path,
+    directories: &BTreeSet<&'a [u8]>,
+    untracked: &BTreeSet<&[u8]>,
+) -> std::io::Result<BTreeSet<&'a [u8]>> {
+    let mut asked = Vec::new();
+    for directory in directories.iter().filter(|directory| {
+        !directory
+            .iter()
+            .any(|byte| PATTERN_CHARACTERS.contains(byte))
+    }) {
+        asked.extend_from_slice(directory);
+        asked.push(0);
+    }
+    if asked.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let matched = read(
+        local(path)
+            .args(["check-ignore", "--verbose", "-z", "--stdin"])
+            // The one command here that refuses the pin: it takes pathspecs
+            // and rejects the magic that makes one literal. What stands in
+            // for the pin is that no path a pattern could read differently
+            // from its own name is asked about at all.
+            .env_remove("GIT_LITERAL_PATHSPECS"),
+        "read which directories the repository ignores",
+        Some(&asked),
+        &[NOTHING_IGNORED],
+    )?;
+    let fields: Vec<&[u8]> = matched.split(|byte| *byte == 0).collect();
+    let mut disowned = BTreeSet::new();
+    for record in fields.as_chunks::<IGNORE_MATCH_FIELDS>().0 {
+        let (source, rule, covered) = (record[0], record[2], record[IGNORE_MATCH_FIELDS - 1]);
+        // A rule git matched with a `!` in front of it is the repository
+        // taking a path back out of what it ignores, which `check-ignore`
+        // reports alongside the rules that ignore one.
+        if rule.starts_with(b"!") || !declares(source, untracked) {
+            continue;
+        }
+        if let Some(directory) = directories.get(covered) {
+            disowned.insert(*directory);
+        }
+    }
+    Ok(disowned)
+}
+
+/// Whether a rule `git check-ignore --verbose` sourced from `source` is one
+/// the repository declares: a `.gitignore` of its own, named by a path inside
+/// the worktree rather than by an absolute one, and tracked rather than
+/// standing among the files the worktree does not track.
+fn declares(source: &[u8], untracked: &BTreeSet<&[u8]>) -> bool {
+    source.rsplit(|byte| *byte == b'/').next() == Some(IGNORE_FILE.as_bytes())
+        && !source.starts_with(b"/")
+        && !untracked.contains(source)
 }
 
 /// Whether an `ls-files -v` listing marks any entry assume-unchanged, which it
@@ -1396,6 +1540,87 @@ mod tests {
                 "{directory:?}"
             );
         }
+    }
+
+    /// A `.gitignore` inside a directory the repository's own committed rules
+    /// ignore came with what a run installed there, and the repository called
+    /// that whole directory disposable: a worktree holding nothing else is
+    /// still a worktree holding nothing.
+    #[test]
+    fn an_ignore_file_inside_an_ignored_directory_is_not_work() {
+        let repositories = repositories();
+        let path = repositories.worktrees.join("run");
+        let checkout = add(&repositories.base, &path, "origin/HEAD").unwrap();
+        std::fs::write(path.join(IGNORE_FILE), "packages/\n").unwrap();
+        git(&path, &["add", IGNORE_FILE]);
+        git(&path, &["commit", "-q", "-m", "ignore packages"]);
+        let start = git(&path, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(path.join("packages/dependency/nested")).unwrap();
+        std::fs::write(path.join("packages/dependency/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(path.join("packages/dependency/nested/.gitignore"), "*\n").unwrap();
+        std::fs::write(path.join("packages/dependency/index.js"), "installed\n").unwrap();
+
+        assert_eq!(
+            unfinished(&checkout, &[&start]).unwrap(),
+            Unfinished::default()
+        );
+    }
+
+    /// The directory holding a `.gitignore` answers for it, so a run cannot
+    /// write one into a directory the repository tracks and have the rules it
+    /// carries hide both itself and the work beside it.
+    #[test]
+    fn an_ignore_file_a_run_writes_into_a_tracked_directory_still_counts() {
+        let repositories = repositories();
+        let path = repositories.worktrees.join("run");
+        let checkout = add(&repositories.base, &path, "origin/HEAD").unwrap();
+        std::fs::create_dir_all(path.join("tracked")).unwrap();
+        std::fs::write(path.join("tracked/kept.txt"), "committed\n").unwrap();
+        git(&path, &["add", "tracked/kept.txt"]);
+        git(&path, &["commit", "-q", "-m", "a tracked directory"]);
+        let start = git(&path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join("tracked/.gitignore"), "*\n").unwrap();
+        std::fs::write(path.join("tracked/work.txt"), "unsaved\n").unwrap();
+
+        assert!(unfinished(&checkout, &[&start]).unwrap().uncommitted);
+    }
+
+    /// A clone's own `info/exclude` is not the repository declaring anything,
+    /// here as everywhere else: a run that writes one cannot have the
+    /// directory it names disown the `.gitignore` the run put inside it.
+    #[test]
+    fn an_ignore_file_under_a_directory_only_the_exclude_file_hides_still_counts() {
+        let repositories = repositories();
+        let path = repositories.worktrees.join("run");
+        let checkout = add(&repositories.base, &path, "origin/HEAD").unwrap();
+        let start = git(&path, &["rev-parse", "HEAD"]);
+        let exclude = path.join(git(&path, &["rev-parse", "--git-path", "info/exclude"]));
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "hidden/\n").unwrap();
+        std::fs::create_dir_all(path.join("hidden")).unwrap();
+        std::fs::write(path.join("hidden/.gitignore"), "*\n").unwrap();
+        std::fs::write(path.join("hidden/work.txt"), "unsaved\n").unwrap();
+
+        assert!(unfinished(&checkout, &[&start]).unwrap().uncommitted);
+    }
+
+    /// A rule the repository matched with a `!` in front of it takes a path
+    /// back out of what it ignores, so the directory it names is not disowned
+    /// and the `.gitignore` a run left inside it is still work.
+    #[test]
+    fn an_ignore_file_under_a_directory_a_rule_takes_back_still_counts() {
+        let repositories = repositories();
+        let path = repositories.worktrees.join("run");
+        let checkout = add(&repositories.base, &path, "origin/HEAD").unwrap();
+        std::fs::write(path.join(IGNORE_FILE), "packages/*\n!packages/kept\n").unwrap();
+        git(&path, &["add", IGNORE_FILE]);
+        git(&path, &["commit", "-q", "-m", "ignore packages but one"]);
+        let start = git(&path, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(path.join("packages/kept")).unwrap();
+        std::fs::write(path.join("packages/kept/.gitignore"), "*\n").unwrap();
+        std::fs::write(path.join("packages/kept/work.txt"), "unsaved\n").unwrap();
+
+        assert!(unfinished(&checkout, &[&start]).unwrap().uncommitted);
     }
 
     #[test]
