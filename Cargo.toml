@@ -66,6 +66,10 @@ thiserror = "2"
 # of its own: 7.8 moved `onig` behind a feature its default set carries and this
 # workspace turns off, and tokenizers refuses to compile with neither `onig`
 # nor `fancy-regex`. fancy-regex is the pure-Rust one, so no oniguruma to build.
+# This pin only keeps a backend present for as long as whatever fastembed
+# version a free resolution picks still wants a semver-compatible 0.23.x
+# tokenizers; revisit it if fastembed bumps its own tokenizers requirement
+# past that range.
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tokio = "1.53"
 tokio-util = { version = "0.7", features = ["codec"] }
